@@ -10,6 +10,11 @@ import hashlib
 import json
 import re
 from dotenv import load_dotenv
+# -------------------- Email (SMTP) Imports --------------------
+import smtplib                          # Python's built-in library for sending emails using SMTP (mail servers)
+from email.mime.text import MIMEText    # Helps create the "text body" of an email (plain text or HTML)
+from email.mime.multipart import MIMEMultipart  
+# Used to build emails with multiple parts (for example: plain text + HTML, or text + attachments)
 
 # ADDED: Imports for new logic
 import google.generativeai as genai   # ✅ same import
@@ -18,6 +23,12 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 # -------------------- ENVIRONMENT --------------------
 load_dotenv()
+# -------------------- Email Configuration --------------------
+# Read sensitive values from the .env file (loaded earlier by load_dotenv)
+MAIL_USERNAME = os.environ.get("MAIL_USERNAME")       # The Gmail address you’ll send alerts from
+MAIL_PASSWORD = os.environ.get("MAIL_PASSWORD")       # The Google App Password (16-character password)
+MAIL_SERVER = os.environ.get("MAIL_SERVER", "smtp.gmail.com")  # Mail server (default: Gmail SMTP server)
+MAIL_PORT = int(os.environ.get("MAIL_PORT", 587))     # Port for TLS (587 is standard for Gmail)
 
 # -------------------- Flask app setup --------------------
 app = Flask(__name__)
@@ -91,6 +102,40 @@ class Comparison(db.Model):
     platform = db.Column(db.String(50))
     product_url = db.Column(db.Text, nullable=False)
     added_date = db.Column(db.DateTime, default=datetime.utcnow)
+def send_email(to_email, subject, body):
+    """
+    Send an email using Gmail SMTP.
+    - to_email: recipient address (the user’s login email)
+    - subject: email subject line
+    - body: the text message (plain text here)
+    """
+    
+    # Safety check: if MAIL_USERNAME or MAIL_PASSWORD isn’t set in .env, skip sending
+    if not MAIL_USERNAME or not MAIL_PASSWORD:
+        print("⚠️ Email not configured. Skipping send.")
+        return
+
+    try:
+        # Create a MIME email (can hold text, HTML, or attachments)
+        msg = MIMEMultipart()
+        msg["From"] = MAIL_USERNAME          # Sender email (your Gmail)
+        msg["To"] = to_email                 # Recipient email
+        msg["Subject"] = subject             # Subject line
+
+        # Attach the plain text body
+        msg.attach(MIMEText(body, "plain"))
+
+        # Connect to Gmail’s SMTP server
+        with smtplib.SMTP(MAIL_SERVER, MAIL_PORT) as server:
+            server.starttls()  # Start TLS encryption (secure connection)
+            server.login(MAIL_USERNAME, MAIL_PASSWORD)  # Login using your Gmail + App Password
+            server.sendmail(MAIL_USERNAME, to_email, msg.as_string())  # Send email
+
+        print(f"📧 Email sent to {to_email}: {subject}")
+
+    except Exception as e:
+        # If anything goes wrong, log the error instead of crashing the app
+        print(f"❌ Failed to send email: {e}")
 
 # -------------------- Scraper + Gemini Logic --------------------
 def clean_price(price_str: str) -> float | None:
@@ -164,29 +209,79 @@ def fetch_product_data(url: str, max_retries: int = 3) -> dict:
 
 # -------------------- Scheduler --------------------
 def poll_all_products():
+    """
+    Scheduler task:
+    - Fetches all products from the database
+    - Scrapes their latest price
+    - Updates product + price history
+    - Checks if price dropped below target → sends email alert
+    """
     with app.app_context():
         print(f'[Scheduler] Polling products for price updates at {datetime.utcnow()}')
+        
+        # Fetch all products from DB
         products = Product.query.all()
 
         for prod in products:
             try:
+                # Scrape product data (returns dict with {price, title, etc.})
                 data = fetch_product_data(prod.url)
                 price = data.get("price")
 
                 if price is not None:
+                    # Update product's current price
                     prod.current_price = price
-                    db.session.add(PriceHistory(product_id=prod.product_id, price=price))
-                    if price <= prod.target_price:
-                        existing_alert = Alert.query.filter_by(product_id=prod.product_id, status="pending").first()
-                        if not existing_alert:
-                            db.session.add(Alert(product_id=prod.product_id, price_at_alert=price, status="pending"))
-                            print(f"[Scheduler] !!! PRICE ALERT for '{prod.product_name}' !!!")
 
+                    # Add this price entry into price history
+                    db.session.add(PriceHistory(product_id=prod.product_id, price=price))
+
+                    # -------------------- PRICE ALERT LOGIC --------------------
+                    if price <= prod.target_price:
+                        # Check if an alert for this product is already pending
+                        existing_alert = Alert.query.filter_by(
+                            product_id=prod.product_id, status="pending"
+                        ).first()
+
+                        # If no pending alert, create one + send email
+                        if not existing_alert:
+                            # Save alert record in DB
+                            db.session.add(Alert(
+                                product_id=prod.product_id,
+                                price_at_alert=price,
+                                status="pending"
+                            ))
+
+                            # Find the user who added this product
+                            user = User.query.get(prod.user_id)
+                            if user:
+                                # Prepare email content
+                                subject = f"Price Alert: {prod.product_name}"
+                                body = f"""
+                                Hi {user.name},
+
+                                Good news! The price for "{prod.product_name}" has dropped to ₹{price}, 
+                                which is below your target of ₹{prod.target_price}.
+
+                                Product link: {prod.url}
+
+                                -- TrackMyDeal
+                                """
+                                # Send email to the user
+                                send_email(user.email, subject, body)
+
+                            print(f"[Scheduler] !!! PRICE ALERT for '{prod.product_name}' !!!")
+                    # ----------------------------------------------------------
+
+                    # Commit changes (price + history + any alert)
                     db.session.commit()
                     print(f"[Scheduler] Updated '{prod.product_name}' to ₹{price}")
+
                 else:
+                    # If scraper couldn’t fetch price
                     print(f"[Scheduler] Price not found for '{prod.product_name}'")
+
             except Exception as e:
+                # Roll back transaction if error occurs for this product
                 db.session.rollback()
                 print(f"[Scheduler] Error updating product {prod.product_id}: {e}")
 
