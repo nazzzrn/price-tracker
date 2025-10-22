@@ -2,29 +2,192 @@
 {% block title %}Compare Products{% endblock %}
 {% block content %}
 <div class="row justify-content-center mt-5">
-  <div class="col-md-8">
+  <div class="col-md-10">
     <div class="card p-4 shadow-lg border-0">
       <h3 class="text-center text-warning mb-3">Compare Product Prices</h3>
       <p class="text-muted text-center">
-        Enter product URLs from different platforms to compare prices and trends.
+        Select two products to compare their latest prices and their recent price trends.
       </p>
 
-      <form method="POST">
-        <div class="mb-3">
-          <label class="form-label">Product URL #1</label>
-          <input type="url" class="form-control" name="url1">
+      {% if error %}
+        <div class="alert alert-danger">{{ error }}</div>
+      {% endif %}
+
+      <form method="POST" id="compareForm">
+        <div class="row g-3">
+          <div class="col-md-6">
+            <label class="form-label">Product #1</label>
+            <select class="form-select" name="product1" id="product1" required>
+              <option value="">-- Select a Product --</option>
+              {% for p in products %}
+                <option value="{{ p.product_id }}" {% if result and result.p1 and result.p1.id == p.product_id %}selected{% endif %}>
+                  {{ p.product_name or p.url }}
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="col-md-6">
+            <label class="form-label">Product #2</label>
+            <select class="form-select" name="product2" id="product2" required>
+              <option value="">-- Select a Product --</option>
+              {% for p in products %}
+                <option value="{{ p.product_id }}" {% if result and result.p2 and result.p2.id == p.product_id %}selected{% endif %}>
+                  {{ p.product_name or p.url }}
+                </option>
+              {% endfor %}
+            </select>
+          </div>
         </div>
-        <div class="mb-3">
-          <label class="form-label">Product URL #2</label>
-          <input type="url" class="form-control" name="url2">
-        </div>
-        <div class="d-grid">
+
+        <div class="d-grid mt-3">
           <button class="btn btn-warning">Compare</button>
         </div>
       </form>
+
+      {% if result %}
+      <hr>
+      <h5 class="text-center text-secondary mt-3">Comparison Result</h5>
+
+      <div class="row mt-3">
+        <!-- Product 1 card -->
+        <div class="col-md-6">
+          <div class="card p-3 {% if result.cheaper == 'p1' %}border border-3 border-success{% endif %}">
+            <div class="d-flex justify-content-between align-items-start">
+              <div>
+                <h6 class="mb-1">{{ result.p1.name }}</h6>
+                <small class="text-muted">{{ result.p1.platform }}</small>
+              </div>
+              {% if result.cheaper == 'p1' %}
+                <span class="badge bg-success">Best Deal</span>
+              {% elif result.cheaper == 'equal' %}
+                <span class="badge bg-secondary">Equal Price</span>
+              {% endif %}
+            </div>
+            <p class="mt-2 mb-0">
+              Current price: <strong>₹{{ result.p1.price if result.p1.price is not none else "N/A" }}</strong>
+            </p>
+            <a href="{{ result.p1.url }}" target="_blank" class="btn btn-sm btn-outline-primary mt-2">View Product</a>
+          </div>
+        </div>
+
+        <!-- Product 2 card -->
+        <div class="col-md-6">
+          <div class="card p-3 {% if result.cheaper == 'p2' %}border border-3 border-success{% endif %}">
+            <div class="d-flex justify-content-between align-items-start">
+              <div>
+                <h6 class="mb-1">{{ result.p2.name }}</h6>
+                <small class="text-muted">{{ result.p2.platform }}</small>
+              </div>
+              {% if result.cheaper == 'p2' %}
+                <span class="badge bg-success">Best Deal</span>
+              {% elif result.cheaper == 'equal' %}
+                <span class="badge bg-secondary">Equal Price</span>
+              {% endif %}
+            </div>
+            <p class="mt-2 mb-0">
+              Current price: <strong>₹{{ result.p2.price if result.p2.price is not none else "N/A" }}</strong>
+            </p>
+            <a href="{{ result.p2.url }}" target="_blank" class="btn btn-sm btn-outline-primary mt-2">View Product</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Multi-trend chart -->
+      <div class="mt-4">
+        <h6 class="text-center text-muted">Price History - Last recorded points</h6>
+        <canvas id="multiTrendChart" style="max-height:360px;"></canvas>
+      </div>
+      {% endif %}
 
       <a href="{{ url_for('menu') }}" class="btn btn-secondary mt-3">Back to Menu</a>
     </div>
   </div>
 </div>
+{% endblock %}
+
+{% block scripts %}
+{{ super() }}
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+  // If result exists, we have server-rendered variables for product ids
+  const result = {{ result|tojson }};
+  if (!result) return;
+
+  const p1 = result.p1;
+  const p2 = result.p2;
+
+  // Fetch trend data for both products
+  const fetchTrend = id => fetch(`/trend_data/${id}`).then(r => r.json()).catch(()=>[]);
+
+  Promise.all([fetchTrend(p1.id), fetchTrend(p2.id)])
+    .then(([data1, data2]) => {
+      // If both empty, don't render chart
+      if ((!data1 || data1.length === 0) && (!data2 || data2.length === 0)) {
+        return;
+      }
+
+      // Build a unified label set (dates)
+      const datesSet = new Set();
+      data1.forEach(it => datesSet.add(new Date(it.date).toLocaleDateString()));
+      data2.forEach(it => datesSet.add(new Date(it.date).toLocaleDateString()));
+      const labels = Array.from(datesSet).sort((a,b) => new Date(a) - new Date(b));
+
+      // Convert arrays to maps for quick lookup by date string
+      const map1 = new Map(data1.map(it => [new Date(it.date).toLocaleDateString(), it.price]));
+      const map2 = new Map(data2.map(it => [new Date(it.date).toLocaleDateString(), it.price]));
+
+      // Build aligned price arrays (null if missing)
+      const prices1 = labels.map(lbl => map1.has(lbl) ? map1.get(lbl) : null);
+      const prices2 = labels.map(lbl => map2.has(lbl) ? map2.get(lbl) : null);
+
+      const ctx = document.getElementById('multiTrendChart').getContext('2d');
+
+      new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: labels,
+          datasets: [
+            {
+              label: p1.name,
+              data: prices1,
+              spanGaps: true,
+              borderColor: 'rgba(0, 123, 255, 1)',
+              backgroundColor: 'rgba(0, 123, 255, 0.08)',
+              tension: 0.2,
+              fill: true,
+            },
+            {
+              label: p2.name,
+              data: prices2,
+              spanGaps: true,
+              borderColor: 'rgba(255, 193, 7, 1)',
+              backgroundColor: 'rgba(255, 193, 7, 0.08)',
+              tension: 0.2,
+              fill: true,
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          interaction: {
+            mode: 'index',
+            intersect: false,
+          },
+          scales: {
+            y: {
+              beginAtZero: false,
+              ticks: {
+                callback: function(value) { return '₹' + value; }
+              }
+            }
+          }
+        }
+      });
+    })
+    .catch(err => console.error('Error loading trend data for comparison chart', err));
+});
+</script>
 {% endblock %}

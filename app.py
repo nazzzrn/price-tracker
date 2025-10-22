@@ -10,6 +10,8 @@ import hashlib
 import json
 import re
 from dotenv import load_dotenv
+from urllib.parse import urlparse
+
 # -------------------- Email (SMTP) Imports --------------------
 import smtplib                          # Python's built-in library for sending emails using SMTP (mail servers)
 from email.mime.text import MIMEText    # Helps create the "text body" of an email (plain text or HTML)
@@ -79,6 +81,8 @@ class Product(db.Model):
     price_history = db.relationship("PriceHistory", backref="product", lazy=True)
     alerts = db.relationship("Alert", backref="product", lazy=True)
     comparisons = db.relationship("Comparison", backref="product", lazy=True)
+    is_dummy = db.Column(db.Boolean, default=False)
+
 
 class PriceHistory(db.Model):
     __tablename__ = "pricehistory"
@@ -102,6 +106,34 @@ class Comparison(db.Model):
     platform = db.Column(db.String(50))
     product_url = db.Column(db.Text, nullable=False)
     added_date = db.Column(db.DateTime, default=datetime.utcnow)
+
+def get_platform_from_product(product: Product) -> str:
+    """
+    Try to return the platform for a product.
+    Priority:
+    1. If there's a Comparison entry for this product, use its platform (first one).
+    2. Otherwise, parse the domain from product.url.
+    """
+    # 1) Check comparisons relationship (if any)
+    try:
+        if product.comparisons and len(product.comparisons) > 0:
+            # use the platform name from first comparison, if set
+            if product.comparisons[0].platform:
+                return product.comparisons[0].platform
+    except Exception:
+        pass
+
+    # 2) Fallback: parse domain from the product URL
+    try:
+        parsed = urlparse(product.url or "")
+        domain = parsed.netloc
+        # remove www.
+        if domain.startswith("www."):
+            domain = domain[4:]
+        return domain or "Unknown"
+    except Exception:
+        return "Unknown"
+
 def send_email(to_email, subject, body):
     """
     Send an email using Gmail SMTP.
@@ -185,8 +217,8 @@ def fetch_product_data(url: str, max_retries: int = 3) -> dict:
                 image = page.screenshot(clip={
                     "x": 200,
                     "y": 200,
-                    "width": 600,
-                    "height": 450
+                    "width": 800,
+                    "height": 800
                 })
                 browser.close()
 
@@ -285,7 +317,7 @@ def poll_all_products():
                 db.session.rollback()
                 print(f"[Scheduler] Error updating product {prod.product_id}: {e}")
 
-SCHEDULER_INTERVAL_MINUTES = 10
+SCHEDULER_INTERVAL_MINUTES = 180
 scheduler = BackgroundScheduler()
 scheduler.add_job(
     func=poll_all_products,
@@ -420,10 +452,65 @@ def trend_data(product_id):
     return jsonify(data)
 
 @app.route('/compare')
+@app.route('/compare', methods=['GET', 'POST'])
 def compare():
     if 'user' not in session:
         return redirect(url_for('login'))
-    return render_template('compare.html')
+
+    # Fetch all products in DB (regardless of user)
+    all_products = Product.query.order_by(Product.product_name.asc()).all()
+    result = None
+    error = None
+
+    if request.method == 'POST':
+        # product1 and product2 will be product_id strings
+        product1_id = request.form.get('product1')
+        product2_id = request.form.get('product2')
+
+        if not product1_id or not product2_id:
+            error = "Please select two products to compare."
+        elif product1_id == product2_id:
+            error = "Please select two different products."
+        else:
+            p1 = Product.query.get(int(product1_id))
+            p2 = Product.query.get(int(product2_id))
+
+            if not p1 or not p2:
+                error = "One of the selected products could not be found."
+            else:
+                # Build result object
+                result = {
+                    'p1': {
+                        'id': p1.product_id,
+                        'name': p1.product_name or p1.url,
+                        'price': p1.current_price,
+                        'url': p1.url,
+                        'platform': get_platform_from_product(p1)
+                    },
+                    'p2': {
+                        'id': p2.product_id,
+                        'name': p2.product_name or p2.url,
+                        'price': p2.current_price,
+                        'url': p2.url,
+                        'platform': get_platform_from_product(p2)
+                    },
+                    'cheaper': None  # will store 'p1' or 'p2' if determinable
+                }
+
+                # Decide cheaper product (if both prices exist)
+                try:
+                    if (p1.current_price is not None) and (p2.current_price is not None):
+                        if p1.current_price < p2.current_price:
+                            result['cheaper'] = 'p1'
+                        elif p2.current_price < p1.current_price:
+                            result['cheaper'] = 'p2'
+                        else:
+                            result['cheaper'] = 'equal'
+                except Exception:
+                    result['cheaper'] = None
+
+    return render_template('compare.html', products=all_products, result=result, error=error)
+
 
 # -------------------- Main --------------------
 if __name__ == '__main__':
